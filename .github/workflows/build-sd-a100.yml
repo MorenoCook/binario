@@ -1,0 +1,103 @@
+name: Build stable-diffusion.cpp (Colab A100)
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_version:
+        description: "Versión de CUDA en Colab (usa 13-0 por defecto o 12-8 en runtimes previos)"
+        required: true
+        default: "13-0"
+        type: choice
+        options:
+          - "13-0"
+          - "12-8"
+      create_release:
+        description: "Publicar en GitHub Releases (permite descargar directo con wget en Colab)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Instalar CUDA Toolkit mínimo y dependencias
+        run: |
+          set -e
+          CUDA_APT="${{ inputs.cuda_version }}"
+          CUDA_DOT="${CUDA_APT//-/.}"
+
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          rm -f cuda-keyring_1.1-1_all.deb
+
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build \
+            libssl-dev \
+            "cuda-minimal-build-${CUDA_APT}" \
+            "cuda-cccl-${CUDA_APT}" \
+            "libcublas-dev-${CUDA_APT}"
+          sudo apt-get clean
+
+          echo "CUDA_DOT=${CUDA_DOT}" >> "$GITHUB_ENV"
+          echo "CUDA_HOME=/usr/local/cuda-${CUDA_DOT}" >> "$GITHUB_ENV"
+          echo "CUDAToolkit_ROOT=/usr/local/cuda-${CUDA_DOT}" >> "$GITHUB_ENV"
+          echo "/usr/local/cuda-${CUDA_DOT}/bin" >> "$GITHUB_PATH"
+
+      - name: Clonar stable-diffusion.cpp (última versión + submódulos)
+        run: |
+          git clone --depth 1 https://github.com/leejet/stable-diffusion.cpp.git
+          cd stable-diffusion.cpp
+          git submodule update --init --recursive
+          echo "SD_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Configurar con CMake (A100 / SM80)
+        run: |
+          nvcc --version
+          cmake -S stable-diffusion.cpp -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSD_CUDA=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="80" \
+            -DSD_BUILD_EXAMPLES=ON \
+            -DSD_BUILD_SERVER=ON \
+            -DSD_OPENSSL=ON \
+            -DBUILD_SHARED_LIBS=OFF
+
+      - name: Compilar sd-cli y sd-server
+        run: |
+          cmake --build build --config Release --target sd-cli sd-server -j 2
+
+      - name: Empaquetar binarios
+        run: |
+          mkdir -p dist/bin
+          cp build/bin/sd-cli build/bin/sd-server dist/bin/
+          chmod +x dist/bin/sd-cli dist/bin/sd-server
+          ldd dist/bin/sd-cli
+          tar -czvf "dist/sd-cpp-a100-latest.tar.gz" -C dist/bin sd-cli sd-server
+
+      - name: Subir Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sd-cpp-a100-cuda${{ env.CUDA_DOT }}-${{ env.SD_SHA }}
+          path: dist/sd-cpp-a100-latest.tar.gz
+          retention-days: 30
+
+      - name: Publicar en Releases (para descarga directa en Colab)
+        if: ${{ inputs.create_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NOTES="Compilado desde leejet/stable-diffusion.cpp (\`${{ env.SD_SHA }}\`) para Ubuntu 24.04, CUDA ${{ env.CUDA_DOT }} y NVIDIA A100 (sm_80)."
+          if gh release view latest-a100 >/dev/null 2>&1; then
+            gh release upload latest-a100 dist/sd-cpp-a100-latest.tar.gz --clobber
+            gh release edit latest-a100 --notes "$NOTES"
+          else
+            gh release create latest-a100 dist/sd-cpp-a100-latest.tar.gz \
+              --title "stable-diffusion.cpp A100 (SM80)" \
+              --notes "$NOTES"
+          fi
